@@ -24,6 +24,12 @@ AUTHORIZED_CREATORS = {
     "ziyaffd",
     "csobaby",
 }
+# If numeric IDs are configured, they take precedence over usernames.
+AUTHORIZED_CREATOR_IDS = {
+    int(value.strip())
+    for value in os.getenv("AUTHORIZED_CREATOR_IDS", "").split(",")
+    if value.strip().isdigit()
+}
 CLAIM_WORDS = {"я", "мне", "давай", "+"}
 
 router = Router()
@@ -69,6 +75,15 @@ def is_group(message: Message) -> bool:
     return message.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
 
 
+def is_authorized_creator(message: Message) -> bool:
+    user = message.from_user
+    if user is None:
+        return False
+    if AUTHORIZED_CREATOR_IDS:
+        return user.id in AUTHORIZED_CREATOR_IDS
+    return username_of(message) in AUTHORIZED_CREATORS
+
+
 @router.message(Command("start"))
 async def start(message: Message) -> None:
     await message.answer(
@@ -107,7 +122,7 @@ async def handle_group_message(message: Message) -> None:
     username = username_of(message)
     user = message.from_user
 
-    if text == "есть заказ" and username in AUTHORIZED_CREATORS:
+    if text == "есть заказ" and is_authorized_creator(message):
         # Keep the chat quiet. Do not create a second open order while one waits.
         await db.execute(
             """
