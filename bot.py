@@ -5,10 +5,10 @@ import os
 
 import asyncpg
 from aiogram import Bot, Dispatcher, Router
+from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.filters import Command
 from aiogram.types import BotCommand, Message
-from aiogram.client.default import DefaultBotProperties
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("it-order-bot")
@@ -16,7 +16,8 @@ log = logging.getLogger("it-order-bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# Only these managers/owner can open an order.
+# Username bootstrap list. For production-grade authorization, switch to
+# verified Telegram numeric IDs once the managers have run /id.
 AUTHORIZED_CREATORS = {
     "dos1qqq",
     "deanrisktaker",
@@ -45,14 +46,23 @@ async def init_db(pool: asyncpg.Pool) -> None:
             claimed_at TIMESTAMPTZ
         )
     """)
+    # MVP intentionally allows only one unclaimed order in a group at a time.
     await pool.execute("""
-        CREATE INDEX IF NOT EXISTS orders_open_by_chat
-        ON orders (chat_id, id) WHERE status = 'open'
+        CREATE UNIQUE INDEX IF NOT EXISTS one_open_order_per_chat
+        ON orders (chat_id) WHERE status = 'open'
+    """)
+    await pool.execute("""
+        CREATE INDEX IF NOT EXISTS orders_by_chat_and_id
+        ON orders (chat_id, id DESC)
     """)
 
 
+def normalize_text(value: str) -> str:
+    return value.strip().casefold()
+
+
 def username_of(message: Message) -> str:
-    return (message.from_user.username or "").lstrip("@").lower()
+    return (message.from_user.username or "").lstrip("@").casefold()
 
 
 def is_group(message: Message) -> bool:
@@ -83,72 +93,93 @@ async def show_id(message: Message) -> None:
 async def help_command(message: Message) -> None:
     await message.answer(
         "Менеджер открывает заказ сообщением «Есть заказ». "
-        "Первый участник, который напишет «я», «мне», «давай» или «+», "
+        "Первый участник, который напишет ровно «я», «мне», «давай» или «+», "
         "получит его. Команда /id показывает ваш Telegram ID."
     )
 
 
 @router.message()
 async def handle_group_message(message: Message) -> None:
-    global db
     if not is_group(message) or message.from_user is None or not message.text:
         return
 
-    text = message.text.strip().casefold()
+    text = normalize_text(message.text)
     username = username_of(message)
     user = message.from_user
 
     if text == "есть заказ" and username in AUTHORIZED_CREATORS:
-        # Deliberately stay silent when a manager opens an order.
+        # Keep the chat quiet. Do not create a second open order while one waits.
         await db.execute(
             """
             INSERT INTO orders (chat_id, created_by, created_by_username)
             VALUES ($1, $2, $3)
+            ON CONFLICT (chat_id) WHERE status = 'open' DO NOTHING
             """,
             message.chat.id,
             user.id,
             username or None,
         )
-        log.info("New order opened in chat %s by user %s", message.chat.id, user.id)
+        log.info("Order-open message received in chat %s from %s", message.chat.id, user.id)
         return
 
     if text not in CLAIM_WORDS:
         return
 
-    # One SQL statement claims the oldest open order atomically.
-    order = await db.fetchrow(
-        """
-        WITH candidate AS (
-            SELECT id
-            FROM orders
-            WHERE chat_id = $1 AND status = 'open'
-            ORDER BY id
-            FOR UPDATE SKIP LOCKED
-            LIMIT 1
-        )
-        UPDATE orders
-        SET status = 'claimed',
-            claimed_by = $2,
-            claimed_by_username = $3,
-            claimed_by_name = $4,
-            claimed_at = NOW()
-        WHERE id = (SELECT id FROM candidate)
-        RETURNING id
-        """,
-        message.chat.id,
-        user.id,
-        username or None,
-        user.full_name,
-    )
+    # Serialize claims per group. The first transaction claims the order;
+    # anyone arriving next waits, then sees the committed claimed status.
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", message.chat.id)
+            order = await conn.fetchrow(
+                """
+                SELECT id FROM orders
+                WHERE chat_id = $1 AND status = 'open'
+                ORDER BY id
+                LIMIT 1
+                FOR UPDATE
+                """,
+                message.chat.id,
+            )
+            if order is not None:
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'claimed',
+                        claimed_by = $2,
+                        claimed_by_username = $3,
+                        claimed_by_name = $4,
+                        claimed_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order["id"],
+                    user.id,
+                    username or None,
+                    user.full_name,
+                )
+                claimed_order_id = order["id"]
+            else:
+                claimed_order_id = None
+                last_order = await conn.fetchrow(
+                    """
+                    SELECT status FROM orders
+                    WHERE chat_id = $1
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    message.chat.id,
+                )
 
-    if order is None:
-        await message.reply("Сейчас нет свободных заказов.")
+    if claimed_order_id is None:
+        if last_order and last_order["status"] == "claimed":
+            await message.reply("Этот заказ уже забрали. Ждите следующий.")
+        else:
+            await message.reply("Сейчас нет свободных заказов.")
         return
 
     display_name = user.full_name or (f"@{username}" if username else "Участник")
     mention = f'<a href="tg://user?id={user.id}">{html.escape(display_name)}</a>'
     await message.answer(
-        f"Заказ #{order['id']} закреплён за {mention}.",
+        f"Заказ #{claimed_order_id} закреплён за {mention}.",
         parse_mode=ParseMode.HTML,
     )
 
