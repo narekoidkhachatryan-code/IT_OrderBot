@@ -13,7 +13,7 @@ from aiogram.types import BotCommand, Message
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("it-order-bot")
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 # Username bootstrap list. For production-grade authorization, switch to
