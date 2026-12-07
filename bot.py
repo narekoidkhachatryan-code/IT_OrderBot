@@ -194,7 +194,10 @@ async def handle_group_message(message: Message) -> None:
     display_name = user.full_name or (f"@{username}" if username else "Участник")
     mention = f'<a href="tg://user?id={user.id}">{html.escape(display_name)}</a>'
     await message.answer(
-        f"Заказ #{claimed_order_id} закреплён за {mention}.",
+        f"<b>Заказ № {claimed_order_id}</b>\n\n"
+        f"Воркер: {mention}\n\n"
+        "Закреплён до окончания работ над клиентом\n"
+        "Статус: ✅",
         parse_mode=ParseMode.HTML,
     )
 
