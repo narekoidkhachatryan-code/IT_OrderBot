@@ -1,0 +1,192 @@
+import asyncio
+import html
+import logging
+import os
+
+import asyncpg
+from aiogram import Bot, Dispatcher, Router
+from aiogram.enums import ChatType, ParseMode
+from aiogram.filters import Command
+from aiogram.types import BotCommand, Message
+from aiogram.client.default import DefaultBotProperties
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("it-order-bot")
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+
+# Only these managers/owner can open an order.
+AUTHORIZED_CREATORS = {
+    "dos1qqq",
+    "deanrisktaker",
+    "ziyaffd",
+    "csobaby",
+}
+CLAIM_WORDS = {"я", "мне", "давай", "+"}
+
+router = Router()
+db: asyncpg.Pool | None = None
+
+
+async def init_db(pool: asyncpg.Pool) -> None:
+    await pool.execute("""
+        CREATE TABLE IF NOT EXISTS orders (
+            id BIGSERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            created_by BIGINT NOT NULL,
+            created_by_username TEXT,
+            status TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open', 'claimed')),
+            claimed_by BIGINT,
+            claimed_by_username TEXT,
+            claimed_by_name TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            claimed_at TIMESTAMPTZ
+        )
+    """)
+    await pool.execute("""
+        CREATE INDEX IF NOT EXISTS orders_open_by_chat
+        ON orders (chat_id, id) WHERE status = 'open'
+    """)
+
+
+def username_of(message: Message) -> str:
+    return (message.from_user.username or "").lstrip("@").lower()
+
+
+def is_group(message: Message) -> bool:
+    return message.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+
+
+@router.message(Command("start"))
+async def start(message: Message) -> None:
+    await message.answer(
+        "Бот распределения заказов IT-команды готов.\n"
+        "Команда /id покажет ваш Telegram ID."
+    )
+
+
+@router.message(Command("id"))
+async def show_id(message: Message) -> None:
+    user = message.from_user
+    if user is None:
+        return
+    username = f"@{user.username}" if user.username else "не задан"
+    await message.answer(
+        f"Ваш Telegram ID: <code>{user.id}</code>\n"
+        f"Username: {html.escape(username)}"
+    )
+
+
+@router.message(Command("help"))
+async def help_command(message: Message) -> None:
+    await message.answer(
+        "Менеджер открывает заказ сообщением «Есть заказ». "
+        "Первый участник, который напишет «я», «мне», «давай» или «+», "
+        "получит его. Команда /id показывает ваш Telegram ID."
+    )
+
+
+@router.message()
+async def handle_group_message(message: Message) -> None:
+    global db
+    if not is_group(message) or message.from_user is None or not message.text:
+        return
+
+    text = message.text.strip().casefold()
+    username = username_of(message)
+    user = message.from_user
+
+    if text == "есть заказ" and username in AUTHORIZED_CREATORS:
+        # Deliberately stay silent when a manager opens an order.
+        await db.execute(
+            """
+            INSERT INTO orders (chat_id, created_by, created_by_username)
+            VALUES ($1, $2, $3)
+            """,
+            message.chat.id,
+            user.id,
+            username or None,
+        )
+        log.info("New order opened in chat %s by user %s", message.chat.id, user.id)
+        return
+
+    if text not in CLAIM_WORDS:
+        return
+
+    # One SQL statement claims the oldest open order atomically.
+    order = await db.fetchrow(
+        """
+        WITH candidate AS (
+            SELECT id
+            FROM orders
+            WHERE chat_id = $1 AND status = 'open'
+            ORDER BY id
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+        )
+        UPDATE orders
+        SET status = 'claimed',
+            claimed_by = $2,
+            claimed_by_username = $3,
+            claimed_by_name = $4,
+            claimed_at = NOW()
+        WHERE id = (SELECT id FROM candidate)
+        RETURNING id
+        """,
+        message.chat.id,
+        user.id,
+        username or None,
+        user.full_name,
+    )
+
+    if order is None:
+        await message.reply("Сейчас нет свободных заказов.")
+        return
+
+    display_name = user.full_name or (f"@{username}" if username else "Участник")
+    mention = f'<a href="tg://user?id={user.id}">{html.escape(display_name)}</a>'
+    await message.answer(
+        f"Заказ #{order['id']} закреплён за {mention}.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def main() -> None:
+    global db
+    db_url = DATABASE_URL
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+
+    db = await asyncpg.create_pool(
+        dsn=db_url,
+        min_size=1,
+        max_size=5,
+        command_timeout=30,
+        server_settings={"application_name": "it-order-bot"},
+    )
+    await init_db(db)
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    dp.include_router(router)
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Информация о боте"),
+        BotCommand(command="id", description="Показать Telegram ID"),
+        BotCommand(command="help", description="Как распределяются заказы"),
+    ])
+
+    try:
+        log.info("IT Order Bot is starting")
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        await bot.session.close()
+        await db.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
